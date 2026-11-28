@@ -1,6 +1,16 @@
 package com.milauncher.tv;
 
 import android.animation.ValueAnimator;
+import android.app.ActivityManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
+import android.content.pm.ApplicationInfo;
+import android.net.Network;
+import android.os.Handler;
+import android.os.Looper;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.ComponentName;
@@ -86,6 +96,11 @@ public class MainActivity extends Activity {
     private static final String KEY_RECENT = "recent";  // líneas "paquete" (más reciente primero)
     private static final String KEY_HIDDEN = "hidden"; // líneas "paquete"
     private static final String KEY_TIP = "tip_seen";  // ya vio la ayuda de uso
+    private static final String KEY_AUTO_ON = "auto_on";           // cierre automático activado
+    private static final String KEY_AUTO_PKGS = "auto_pkgs";       // apps elegidas para cerrarse solas
+    private static final String KEY_AUTO_SEC = "auto_sec";         // segundos de espera
+    private static final String KEY_AUTO_PENDING = "auto_pending"; // apps elegidas que se abrieron y faltan cerrar
+    private static final int[] AUTO_SECS = {1, 3, 7, 15, 30, 60};
     private static final String KEY_LABELS = "labels";  // líneas "paquete|fecha|nombre"
     private static final String KEY_LABELS_LOC = "labels_loc"; // idioma con el que se guardaron
     private static final String KEY_BG = "bg";          // "p0".."p7"
@@ -206,7 +221,8 @@ public class MainActivity extends Activity {
     private View firstCardRef = null;
 
     private ConnectivityManager cm;
-    private ConnectivityManager.NetworkCallback netCb;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable autoRunnable = () -> runAutoClose();
 
     // ---------- Ciclo de vida ----------
 
@@ -236,8 +252,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        registerNetwork();
         rebuild(false);
+        scheduleAutoClose();
         if (!prefs.getBoolean(KEY_TIP, false)) {
             prefs.edit().putBoolean(KEY_TIP, true).apply();
             root.post(() -> showHelp());
@@ -247,7 +263,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         if (currentPanel != null) currentPanel.dismiss();
-        unregisterNetwork();
+        ui.removeCallbacks(autoRunnable);
         super.onPause();
     }
 
@@ -348,12 +364,12 @@ public class MainActivity extends Activity {
         wifiBtn = new FocusTextView(this);
         wifiBtn.tabStyle = true;
         wifiBtn.idleColor = TEXT_PRIMARY;
-        wifiBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_wifi, 0, 0, 0);
+        wifiBtn.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_connections, 0, 0, 0);
         mutateIcon(wifiBtn);
         wifiBtn.setGravity(Gravity.CENTER);
         wifiBtn.setPadding(dp(8), 0, dp(8), 0);
         wifiBtn.setBackground(tabState.newDrawable());
-        wifiBtn.setOnClickListener(v -> openWifiSettings());
+        wifiBtn.setOnClickListener(v -> showConnections());
         LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(40), dp(40));
         wlp.rightMargin = dp(4);
         rightBubble.addView(wifiBtn, wlp);
@@ -1164,6 +1180,7 @@ public class MainActivity extends Activity {
             recent.add(0, e.pkg);
             while (recent.size() > MAX_RECENT) recent.remove(recent.size() - 1);
             saveRecent();
+            markAutoPending(e.pkg);
         } catch (Exception ex) {
             toast("No se pudo abrir la app");
         }
@@ -1171,7 +1188,7 @@ public class MainActivity extends Activity {
 
     private void showAppMenu(final Entry e, final List<Entry> rowItems, final int index) {
         String[] items = {"Mover a otra categoría", "Mover a la derecha", "Mover a la izquierda",
-                "Ocultar app", "Información de la app", "Desinstalar"};
+                "Ocultar app", "Información de la app", "Forzar cierre", "Desinstalar"};
         showMenu(e.label, items, (d, which) -> {
             switch (which) {
                 case 0: chooseCategoryFor(e); break;
@@ -1179,13 +1196,15 @@ public class MainActivity extends Activity {
                 case 2: moveInRow(e, rowItems, index, -1); break;
                 case 3: hideApp(e, rowItems, index); break;
                 case 4: openAppInfo(e.pkg); break;
+                case 5: forceClose(e); break;
                 default: uninstall(e.pkg);
             }
         });
     }
 
     private void showRecentMenu(final Entry e) {
-        String[] items = {"Quitar de Recientes", "Ocultar app", "Información de la app", "Desinstalar"};
+        String[] items = {"Quitar de Recientes", "Ocultar app", "Información de la app",
+                "Forzar cierre", "Desinstalar"};
         showMenu(e.label, items, (d, which) -> {
             if (which == 0) {
                 recent.remove(e.pkg);
@@ -1195,6 +1214,8 @@ public class MainActivity extends Activity {
                 hideApp(e, null, -1);
             } else if (which == 2) {
                 openAppInfo(e.pkg);
+            } else if (which == 3) {
+                forceClose(e);
             } else {
                 uninstall(e.pkg);
             }
@@ -1313,10 +1334,307 @@ public class MainActivity extends Activity {
         });
     }
 
+    // ---------- Conexiones ----------
+
+    private void showConnections() {
+        List<Opt> o = new ArrayList<>();
+        o.add(header("Accesos directos"));
+        o.add(valueOpt(ID_WIFI, "Wi-Fi", ""));
+        o.add(valueOpt(ID_BT, "Bluetooth", ""));
+        o.add(header("Estado ahora"));
+        Opt wifiSt = info("Wi-Fi");
+        Opt btSt = info("Bluetooth");
+        Opt vpnSt = info("VPN");
+        o.add(wifiSt);
+        o.add(btSt);
+        o.add(vpnSt);
+        Panel p = showOptions("Conexiones", o, (opt, row) -> {
+            if (opt.id == ID_WIFI) openSettingsAction(Settings.ACTION_WIFI_SETTINGS);
+            else if (opt.id == ID_BT) openSettingsAction(Settings.ACTION_BLUETOOTH_SETTINGS);
+        });
+        OptionRow rw = null, rb = null, rv = null;
+        for (OptionRow r : p.rows) {
+            if (r.o == wifiSt) rw = r;
+            else if (r.o == btSt) rb = r;
+            else if (r.o == vpnSt) rv = r;
+        }
+        if (rw == null || rb == null || rv == null) return;
+        final ConnWatcher w = new ConnWatcher(rw, rb, rv);
+        p.onDismiss = w::stop;
+        w.start();
+    }
+
+    /** Mira Wi-Fi, Bluetooth y VPN cada 1,5 s, pero SOLO mientras el panel de Conexiones está abierto. */
+    private class ConnWatcher implements Runnable {
+        final OptionRow wifi, bt, vpn;
+        boolean active;
+        boolean proxiesAsked;
+        BluetoothAdapter adapter;
+        final Map<Integer, BluetoothProfile> proxies = new HashMap<>();
+
+        ConnWatcher(OptionRow wifi, OptionRow bt, OptionRow vpn) {
+            this.wifi = wifi;
+            this.bt = bt;
+            this.vpn = vpn;
+        }
+
+        void start() {
+            active = true;
+            cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            try {
+                adapter = BluetoothAdapter.getDefaultAdapter();
+            } catch (Throwable t) {
+                adapter = null;
+            }
+            ui.post(this);
+        }
+
+        private void askProxies() {
+            proxiesAsked = true;
+            final int[] profiles = {BluetoothProfile.HEADSET, BluetoothProfile.A2DP, 4}; // 4 = teclados y controles (HID)
+            for (int pr : profiles) {
+                try {
+                    adapter.getProfileProxy(MainActivity.this, new BluetoothProfile.ServiceListener() {
+                        @Override
+                        public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                            if (active) proxies.put(profile, proxy);
+                            else adapter.closeProfileProxy(profile, proxy);
+                        }
+
+                        @Override
+                        public void onServiceDisconnected(int profile) {
+                            proxies.remove(profile);
+                        }
+                    }, pr);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        @Override
+        public void run() {
+            if (!active) return;
+            boolean wifiOn = false, vpnOn = false;
+            try {
+                for (Network n : cm.getAllNetworks()) {
+                    NetworkInfo ni = cm.getNetworkInfo(n);
+                    NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                    if (ni == null || !ni.isConnected() || nc == null) continue;
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) wifiOn = true;
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) vpnOn = true;
+                }
+            } catch (Throwable ignored) {
+            }
+            wifi.setInfo(wifiOn ? "Conectado" : "Desconectado", wifiOn);
+            vpn.setInfo(vpnOn ? "Conectada" : "Desconectada", vpnOn);
+
+            String s;
+            boolean good = false;
+            try {
+                if (adapter == null) {
+                    s = "No disponible";
+                } else if (!adapter.isEnabled()) {
+                    s = "Apagado";
+                } else {
+                    if (!proxiesAsked) askProxies();
+                    LinkedHashSet<String> names = new LinkedHashSet<>();
+                    for (BluetoothProfile pr : proxies.values()) {
+                        for (BluetoothDevice d : pr.getConnectedDevices()) {
+                            String nm = d.getName();
+                            names.add(nm != null ? nm : d.getAddress());
+                        }
+                    }
+                    if (names.isEmpty()) {
+                        s = "Sin dispositivos";
+                    } else {
+                        s = TextUtils.join(", ", names);
+                        good = true;
+                    }
+                }
+            } catch (Throwable t) {
+                s = "No disponible";
+            }
+            bt.setInfo(s, good);
+            ui.postDelayed(this, 1500);
+        }
+
+        void stop() {
+            active = false;
+            ui.removeCallbacks(this);
+            if (adapter != null) {
+                for (Map.Entry<Integer, BluetoothProfile> en : proxies.entrySet()) {
+                    try {
+                        adapter.closeProfileProxy(en.getKey(), en.getValue());
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+            proxies.clear();
+        }
+    }
+
+    private void openSettingsAction(String action) {
+        try {
+            Intent i = new Intent(action);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception ex) {
+            try {
+                Intent i = new Intent(Settings.ACTION_SETTINGS);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception ex2) {
+                toast("No se pudo abrir esa pantalla");
+            }
+        }
+    }
+
+    // ---------- Forzar cierre y cierre automático ----------
+
+    /** Forzar cierre manual: con el servicio de accesibilidad activo lo hace solo; si no, abre la info de la app. */
+    private void forceClose(Entry e) {
+        if (CloseService.instance != null) {
+            CloseService.enqueue(Collections.singletonList(e.pkg));
+        } else {
+            openAppInfo(e.pkg);
+            toast("Tocá «Forzar detención». Para que sea automático, activá el servicio de accesibilidad (Ajustes > Memoria)");
+        }
+    }
+
+    /** Apps que nunca se pueden marcar para cierre automático: sistema, VPN, teclado, control remoto y este launcher. */
+    private boolean isProtected(String pkg) {
+        if (pkg.equals(getPackageName())) return true;
+        String p = pkg.toLowerCase(Locale.ROOT);
+        if (p.contains("vpn") || p.contains(".ime") || p.contains("inputmethod")
+                || p.contains("keyboard") || p.contains("remote") || p.contains("bluetooth")) return true;
+        try {
+            ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
+            return (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                    && (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+        } catch (Exception ex) {
+            return true;
+        }
+    }
+
+    private void markAutoPending(String pkg) {
+        if (!prefs.getBoolean(KEY_AUTO_ON, false)) return;
+        if (!readLines(KEY_AUTO_PKGS).contains(pkg)) return;
+        List<String> pend = readLines(KEY_AUTO_PENDING);
+        if (!pend.contains(pkg)) {
+            pend.add(pkg);
+            saveLines(KEY_AUTO_PENDING, pend);
+        }
+    }
+
+    /** Un solo aviso programado, y solo mientras el launcher está a la vista: en reposo no gasta nada. */
+    private void scheduleAutoClose() {
+        ui.removeCallbacks(autoRunnable);
+        if (!prefs.getBoolean(KEY_AUTO_ON, false)) return;
+        if (readLines(KEY_AUTO_PENDING).isEmpty()) return;
+        ui.postDelayed(autoRunnable, prefs.getInt(KEY_AUTO_SEC, 15) * 1000L);
+    }
+
+    private void runAutoClose() {
+        if (currentPanel != null) {
+            scheduleAutoClose(); // hay un panel abierto: esperar otro rato
+            return;
+        }
+        List<String> pend = readLines(KEY_AUTO_PENDING);
+        prefs.edit().putString(KEY_AUTO_PENDING, "").apply();
+        List<String> chosen = readLines(KEY_AUTO_PKGS);
+        List<String> todo = new ArrayList<>();
+        for (String p : pend) if (chosen.contains(p) && !isProtected(p)) todo.add(p);
+        if (todo.isEmpty()) return;
+        if (CloseService.instance != null) {
+            CloseService.enqueue(todo);
+        } else {
+            // Sin accesibilidad: cierre más suave, igual de liviano (mata los procesos en segundo plano).
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            for (String p : todo) {
+                try {
+                    am.killBackgroundProcesses(p);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private String fmtSecs(int s) {
+        return s >= 60 ? (s / 60) + " min" : s + " s";
+    }
+
+    private void saveLines(String key, Collection<String> items) {
+        prefs.edit().putString(key, join(new ArrayList<>(items))).apply();
+    }
+
+    private void showAutoTime() {
+        int cur = prefs.getInt(KEY_AUTO_SEC, 15);
+        List<Opt> t = new ArrayList<>();
+        for (int i = 0; i < AUTO_SECS.length; i++) {
+            Opt x = action(i, fmtSecs(AUTO_SECS[i]));
+            x.selected = AUTO_SECS[i] == cur;
+            t.add(x);
+        }
+        showOptions("Esperar antes de cerrar", t,
+                (x, r) -> prefs.edit().putInt(KEY_AUTO_SEC, AUTO_SECS[x.id]).apply());
+    }
+
+    private void showAutoApps() {
+        Map<String, Entry> inst = queryInstalled();
+        final List<Entry> list = new ArrayList<>();
+        for (Entry e : inst.values()) if (!isProtected(e.pkg)) list.add(e);
+        Collections.sort(list, new Comparator<Entry>() {
+            @Override
+            public int compare(Entry a, Entry b) {
+                return a.label.toLowerCase().compareTo(b.label.toLowerCase());
+            }
+        });
+        if (list.isEmpty()) {
+            toast("No hay apps que se puedan marcar");
+            return;
+        }
+        final Set<String> chosen = new LinkedHashSet<>(readLines(KEY_AUTO_PKGS));
+        List<Opt> ao = new ArrayList<>();
+        for (int i = 0; i < list.size(); i++) {
+            Opt x = toggleOpt(i, list.get(i).label, chosen.contains(list.get(i).pkg));
+            x.pkg = list.get(i).pkg;
+            ao.add(x);
+        }
+        showOptions("Apps que se cierran solas", ao, (x, r) -> {
+            String pkg = list.get(x.id).pkg;
+            if (!chosen.remove(pkg)) chosen.add(pkg);
+            saveLines(KEY_AUTO_PKGS, chosen);
+            if (r != null) r.toggle();
+        });
+        for (Entry e : list) {
+            if (!iconCache.containsKey(e.pkg) && loading.add(e.pkg)) loadIconAsync(e);
+        }
+    }
+
+    private void showAccessibilityHelp() {
+        List<Opt> ao = new ArrayList<>();
+        ao.add(action(0, "Abrir Accesibilidad de Android"));
+        ao.add(action(1, "Ver el comando para activarlo por ADB"));
+        showOptions("Servicio de accesibilidad", ao, (x, r) -> {
+            if (x.id == 0) {
+                openSettingsAction(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            } else {
+                showMessage("Activar por ADB",
+                        "Estado ahora: " + (CloseService.instance != null ? "activo" : "inactivo") + "\n\n"
+                        + "adb shell settings put secure enabled_accessibility_services "
+                        + "com.milauncher.tv/com.milauncher.tv.CloseService\n\n"
+                        + "adb shell settings put secure accessibility_enabled 1\n\n"
+                        + "Solo mira las pantallas de Ajustes. Sin este servicio, el cierre automático "
+                        + "usa un cierre más suave y no toca ninguna pantalla.");
+            }
+        });
+    }
+
     // ---------- Ajustes ----------
 
     private static final int ID_NEWCAT = 1, ID_RENAME = 2, ID_MOVECAT = 3, ID_DELCAT = 4,
-            ID_SIZE = 5, ID_BG = 6, ID_DYN = 7, ID_HIDDEN = 8, ID_HELP = 9, ID_ANDROID = 10;
+            ID_SIZE = 5, ID_BG = 6, ID_DYN = 7, ID_HIDDEN = 8, ID_HELP = 9, ID_ANDROID = 10,
+            ID_AUTO = 11, ID_AUTO_TIME = 12, ID_AUTO_APPS = 13, ID_ACC = 14, ID_WIFI = 21, ID_BT = 22;
 
     private void showSettingsMenu() {
         Map<String, Entry> inst = queryInstalled();
@@ -1335,6 +1653,11 @@ public class MainActivity extends Activity {
         o.add(toggleOpt(ID_DYN, "Fondo que cambia con la app", dynBg));
         o.add(header("Apps"));
         o.add(valueOpt(ID_HIDDEN, "Apps ocultas", String.valueOf(hiddenCount)));
+        o.add(header("Memoria"));
+        o.add(toggleOpt(ID_AUTO, "Cierre automático de apps", prefs.getBoolean(KEY_AUTO_ON, false)));
+        o.add(valueOpt(ID_AUTO_TIME, "Esperar antes de cerrar", fmtSecs(prefs.getInt(KEY_AUTO_SEC, 15))));
+        o.add(valueOpt(ID_AUTO_APPS, "Apps a cerrar", String.valueOf(readLines(KEY_AUTO_PKGS).size())));
+        o.add(valueOpt(ID_ACC, "Servicio de accesibilidad", CloseService.instance != null ? "Activo" : "Inactivo"));
         o.add(header("Ayuda"));
         o.add(action(ID_HELP, "Cómo se usa"));
         o.add(valueOpt(ID_ANDROID, "Ajustes de Android", ""));
@@ -1386,6 +1709,22 @@ public class MainActivity extends Activity {
                     break;
                 case ID_HIDDEN:
                     showHiddenApps();
+                    break;
+                case ID_AUTO: {
+                    boolean autoOn = !prefs.getBoolean(KEY_AUTO_ON, false);
+                    prefs.edit().putBoolean(KEY_AUTO_ON, autoOn).apply();
+                    if (!autoOn) prefs.edit().putString(KEY_AUTO_PENDING, "").apply();
+                    if (row != null) row.toggle();
+                    break;
+                }
+                case ID_AUTO_TIME:
+                    showAutoTime();
+                    break;
+                case ID_AUTO_APPS:
+                    showAutoApps();
+                    break;
+                case ID_ACC:
+                    showAccessibilityHelp();
                     break;
                 case ID_HELP:
                     showHelp();
@@ -1492,49 +1831,6 @@ public class MainActivity extends Activity {
 
     // ---------- Red ----------
 
-    private void registerNetwork() {
-        try {
-            cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            updateNetwork();
-            if (netCb == null) {
-                netCb = new ConnectivityManager.NetworkCallback() {
-                    @Override
-                    public void onAvailable(android.net.Network n) { postNetworkUpdate(); }
-
-                    @Override
-                    public void onLost(android.net.Network n) { postNetworkUpdate(); }
-                };
-                NetworkRequest req = new NetworkRequest.Builder()
-                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build();
-                cm.registerNetworkCallback(req, netCb);
-            }
-        } catch (Throwable ignored) {
-            // Sin permiso o sin servicio: el ícono queda como está.
-        }
-    }
-
-    private void unregisterNetwork() {
-        try {
-            if (cm != null && netCb != null) cm.unregisterNetworkCallback(netCb);
-        } catch (Throwable ignored) {
-        }
-        netCb = null;
-    }
-
-    private void postNetworkUpdate() {
-        wifiBtn.postDelayed(() -> updateNetwork(), 400);
-    }
-
-    private void updateNetwork() {
-        boolean on = false;
-        try {
-            NetworkInfo ni = cm != null ? cm.getActiveNetworkInfo() : null;
-            on = ni != null && ni.isConnected();
-        } catch (Throwable ignored) {
-        }
-        wifiBtn.setAlpha(on ? 1f : 0.35f);
-    }
-
     private void openWifiSettings() {
         try {
             Intent i = new Intent(Settings.ACTION_WIFI_SETTINGS);
@@ -1564,6 +1860,7 @@ public class MainActivity extends Activity {
         String pkg;
         boolean on;
         boolean selected;
+        boolean info;
         boolean swatch;
         int swA, swB;
 
@@ -1589,6 +1886,14 @@ public class MainActivity extends Activity {
     private Opt toggleOpt(int id, String t, boolean on) {
         Opt o = new Opt(id, K_TOGGLE, t);
         o.on = on;
+        return o;
+    }
+
+    /** Fila de solo lectura (estado): no se enfoca, muestra un valor a la derecha. */
+    private Opt info(String t) {
+        Opt o = new Opt(-2, K_VALUE, t);
+        o.info = true;
+        o.value = "…";
         return o;
     }
 
@@ -1630,8 +1935,8 @@ public class MainActivity extends Activity {
             o = opt;
             on = opt.on;
             boolean head = opt.kind == K_HEADER;
-            setFocusable(!head);
-            setClickable(!head);
+            setFocusable(!head && !opt.info);
+            setClickable(!head && !opt.info);
             if (head) headText = opt.label.toUpperCase();
             if (opt.swatch) {
                 swPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1646,10 +1951,23 @@ public class MainActivity extends Activity {
             invalidate();
         }
 
+        /** Cambia el valor de una fila de estado en vivo. */
+        void setInfo(String v, boolean good) {
+            if (v.length() > 30) v = v.substring(0, 29) + "…";
+            o.value = v;
+            on = good;
+            int w = getWidth();
+            if (w > 0) {
+                int avail = Math.max(dp(40), w - leftInset() - rightReserve());
+                shownTitle = TextUtils.ellipsize(o.label, pOptTitle, avail, TextUtils.TruncateAt.END).toString();
+            }
+            invalidate();
+        }
+
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             setMeasuredDimension(MeasureSpec.getSize(widthSpec),
-                    o.kind == K_HEADER ? dp(34) : dp(56));
+                    o.kind == K_HEADER ? dp(34) : (o.info ? dp(48) : dp(56)));
         }
 
         private int leftInset() {
@@ -1657,6 +1975,7 @@ public class MainActivity extends Activity {
         }
 
         private int rightReserve() {
+            if (o.info) return dp(30) + (o.value != null ? (int) pOptVal.measureText(o.value) : 0);
             switch (o.kind) {
                 case K_TOGGLE:
                     return dp(18 + 50 + 12) + (int) pOptState.measureText("ACTIVADO") + dp(16);
@@ -1686,7 +2005,7 @@ public class MainActivity extends Activity {
             boolean f = isFocused();
             tileRing.setColor(Color.WHITE);
             float r14 = dp(14);
-            tileFill.setColor(f ? 0x40FFFFFF : 0x14FFFFFF);
+            tileFill.setColor(o.info ? 0x0DFFFFFF : (f ? 0x40FFFFFF : 0x14FFFFFF));
             rect.set(0, 0, w, h);
             c.drawRoundRect(rect, r14, r14, tileFill);
             if (f) {
@@ -1726,7 +2045,12 @@ public class MainActivity extends Activity {
             c.drawText(shownTitle, x, base, pOptTitle);
 
             float right = w - dp(18);
-            if (o.kind == K_TOGGLE) {
+            if (o.info) {
+                pOptVal.setColor(on ? ACCENT : TEXT_SECONDARY);
+                float ib = cy - (pOptVal.descent() + pOptVal.ascent()) / 2f;
+                c.drawText(o.value != null ? o.value : "", right, ib, pOptVal);
+                pOptVal.setColor(TEXT_SECONDARY);
+            } else if (o.kind == K_TOGGLE) {
                 float tw = dp(50), th = dp(28);
                 float tl = right - tw;
                 tileFill.setColor(on ? ACCENT : 0x55FFFFFF);
@@ -1781,6 +2105,7 @@ public class MainActivity extends Activity {
         final List<OptionRow> rows = new ArrayList<>();
         View prevFocus;
         boolean shown;
+        Runnable onDismiss;
 
         void show() {
             if (currentPanel != null) currentPanel.dismiss();
@@ -1795,6 +2120,7 @@ public class MainActivity extends Activity {
         void dismiss() {
             if (!shown) return;
             shown = false;
+            if (onDismiss != null) onDismiss.run();
             screenRoot.removeView(layer);
             panelRows.removeAll(rows);
             root.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
@@ -1843,7 +2169,7 @@ public class MainActivity extends Activity {
         return p;
     }
 
-    private void showOptions(String title, List<Opt> opts, final PanelCb cb) {
+    private Panel showOptions(String title, List<Opt> opts, final PanelCb cb) {
         int[] m = panelMetrics();
         int content = dp(120);
         for (Opt o : opts) content += o.kind == K_HEADER ? dp(34) : dp(64);
@@ -1868,7 +2194,7 @@ public class MainActivity extends Activity {
             list.addView(r, lp);
             panelRows.add(r);
             d.rows.add(r);
-            if (o.kind == K_HEADER) continue;
+            if (o.kind == K_HEADER || o.info) continue;
             r.setOnClickListener(v -> {
                 if (o.kind != K_TOGGLE) d.dismiss();
                 cb.on(o, r);
@@ -1878,6 +2204,7 @@ public class MainActivity extends Activity {
         }
         d.show();
         if (focusTarget != null) focusTarget.requestFocus();
+        return d;
     }
 
     /** Lista simple de opciones con el mismo estilo (para los menús cortos). */
