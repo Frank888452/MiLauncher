@@ -1491,14 +1491,11 @@ public class MainActivity extends Activity {
 
     // ---------- Forzar cierre y cierre automático ----------
 
-    /** Forzar cierre manual: con el servicio de accesibilidad activo lo hace solo; si no, abre la info de la app. */
-    private void forceClose(Entry e) {
-        if (CloseService.instance != null) {
-            CloseService.enqueue(Collections.singletonList(e.pkg));
-        } else {
-            openAppInfo(e.pkg);
-            toast("Tocá «Forzar detención». Para que sea automático, activá el servicio de accesibilidad (Ajustes > Memoria)");
-        }
+    /** Forzar cierre manual: en silencio, por el ADB local (am force-stop). Solo avisa si no se pudo. */
+    private void forceClose(final Entry e) {
+        AdbCloser.closeAsync(getApplicationContext(), Collections.singletonList(e.pkg),
+                () -> ui.post(() -> toast("No se pudo cerrar «" + e.label
+                        + "». Probá Ajustes > Memoria > Probar conexión ADB local")));
     }
 
     /** Apps que nunca se pueden marcar para cierre automático: sistema, VPN, teclado, control remoto y este launcher. */
@@ -1545,18 +1542,7 @@ public class MainActivity extends Activity {
         List<String> todo = new ArrayList<>();
         for (String p : pend) if (chosen.contains(p) && !isProtected(p)) todo.add(p);
         if (todo.isEmpty()) return;
-        if (CloseService.instance != null) {
-            CloseService.enqueue(todo);
-        } else {
-            // Sin accesibilidad: cierre más suave, igual de liviano (mata los procesos en segundo plano).
-            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            for (String p : todo) {
-                try {
-                    am.killBackgroundProcesses(p);
-                } catch (Throwable ignored) {
-                }
-            }
-        }
+        AdbCloser.closeAsync(getApplicationContext(), todo, null);
     }
 
     private String fmtSecs(int s) {
@@ -1611,30 +1597,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showAccessibilityHelp() {
-        List<Opt> ao = new ArrayList<>();
-        ao.add(action(0, "Abrir Accesibilidad de Android"));
-        ao.add(action(1, "Ver el comando para activarlo por ADB"));
-        showOptions("Servicio de accesibilidad", ao, (x, r) -> {
-            if (x.id == 0) {
-                openSettingsAction(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-            } else {
-                showMessage("Activar por ADB",
-                        "Estado ahora: " + (CloseService.instance != null ? "activo" : "inactivo") + "\n\n"
-                        + "adb shell settings put secure enabled_accessibility_services "
-                        + "com.milauncher.tv/com.milauncher.tv.CloseService\n\n"
-                        + "adb shell settings put secure accessibility_enabled 1\n\n"
-                        + "Solo mira las pantallas de Ajustes. Sin este servicio, el cierre automático "
-                        + "usa un cierre más suave y no toca ninguna pantalla.");
-            }
-        });
-    }
-
     // ---------- Ajustes ----------
 
     private static final int ID_NEWCAT = 1, ID_RENAME = 2, ID_MOVECAT = 3, ID_DELCAT = 4,
             ID_SIZE = 5, ID_BG = 6, ID_DYN = 7, ID_HIDDEN = 8, ID_HELP = 9, ID_ANDROID = 10,
-            ID_AUTO = 11, ID_AUTO_TIME = 12, ID_AUTO_APPS = 13, ID_ACC = 14, ID_WIFI = 21, ID_BT = 22;
+            ID_AUTO = 11, ID_AUTO_TIME = 12, ID_AUTO_APPS = 13, ID_ADBTEST = 14, ID_WIFI = 21, ID_BT = 22;
 
     private void showSettingsMenu() {
         Map<String, Entry> inst = queryInstalled();
@@ -1657,7 +1624,7 @@ public class MainActivity extends Activity {
         o.add(toggleOpt(ID_AUTO, "Cierre automático de apps", prefs.getBoolean(KEY_AUTO_ON, false)));
         o.add(valueOpt(ID_AUTO_TIME, "Esperar antes de cerrar", fmtSecs(prefs.getInt(KEY_AUTO_SEC, 15))));
         o.add(valueOpt(ID_AUTO_APPS, "Apps a cerrar", String.valueOf(readLines(KEY_AUTO_PKGS).size())));
-        o.add(valueOpt(ID_ACC, "Servicio de accesibilidad", CloseService.instance != null ? "Activo" : "Inactivo"));
+        o.add(action(ID_ADBTEST, "Probar conexión ADB local"));
         o.add(header("Ayuda"));
         o.add(action(ID_HELP, "Cómo se usa"));
         o.add(valueOpt(ID_ANDROID, "Ajustes de Android", ""));
@@ -1723,8 +1690,11 @@ public class MainActivity extends Activity {
                 case ID_AUTO_APPS:
                     showAutoApps();
                     break;
-                case ID_ACC:
-                    showAccessibilityHelp();
+                case ID_ADBTEST:
+                    toast("Probando la conexión ADB local…");
+                    AdbCloser.testAsync(getApplicationContext(), ok -> ui.post(() -> toast(ok
+                            ? "ADB local listo: el cierre automático va a funcionar"
+                            : "No se pudo. Revisá que la depuración ADB por red esté activada y aceptá el aviso en pantalla")));
                     break;
                 case ID_HELP:
                     showHelp();
