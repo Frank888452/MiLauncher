@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.ServiceInfo;
 import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
@@ -107,7 +109,8 @@ public class MainActivity extends Activity {
     private static final List<String> SAFE_HELPERS = Arrays.asList(
             "com.android.webview", "com.google.android.webview", "android.ext.services",
             "com.google.android.ext.services", "com.android.providers.calendar",
-            "com.android.managedprovisioning");
+            "com.android.managedprovisioning", "com.android.providers.media",
+            "com.android.packageinstaller", "com.android.keychain");
     private static final String KEY_LABELS = "labels";  // líneas "paquete|fecha|nombre"
     private static final String KEY_LABELS_LOC = "labels_loc"; // idioma con el que se guardaron
     private static final String KEY_BG = "bg";          // "p0".."p7"
@@ -205,6 +208,7 @@ public class MainActivity extends Activity {
     private final TextPaint pOptVal = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint pOptHead = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint pOptState = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final TextPaint pOptSub = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pLine = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final List<OptionRow> panelRows = new ArrayList<>();
     private boolean tilesDimmed = false;
@@ -1522,19 +1526,19 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Al abrir una app: queda pendiente si está marcada, y los auxiliares marcados se cierran al volver. */
-    private void markAutoPending(String pkg) {
+    /**
+     * Al abrir cualquier app quedan pendientes TODOS los marcados (apps, VPN, WebView, auxiliares...):
+     * si no estaban abiertos, el force-stop simplemente no hace nada.
+     */
+    private void markAutoPending(String launched) {
         if (!prefs.getBoolean(KEY_AUTO_ON, false)) return;
         List<String> chosen = readLines(KEY_AUTO_PKGS);
+        if (chosen.isEmpty()) return;
         List<String> pend = readLines(KEY_AUTO_PENDING);
         boolean changed = false;
-        if (chosen.contains(pkg) && !pend.contains(pkg)) {
-            pend.add(pkg);
-            changed = true;
-        }
-        for (String h : readLines(KEY_AUTO_HELP)) {
-            if (chosen.contains(h) && !pend.contains(h)) {
-                pend.add(h);
+        for (String p : chosen) {
+            if (!pend.contains(p)) {
+                pend.add(p);
                 changed = true;
             }
         }
@@ -1594,7 +1598,7 @@ public class MainActivity extends Activity {
                 return a.label.toLowerCase().compareTo(b.label.toLowerCase());
             }
         });
-        // Procesos auxiliares: paquetes activados que no tienen ícono en el launcher (WebView, servicios extra...).
+        // Auxiliares: paquetes activados sin ícono en el launcher (WebView, servicios, compartidos del sistema no críticos).
         final List<String[]> helpers = new ArrayList<>();
         for (ApplicationInfo ai : pm.getInstalledApplications(0)) {
             if (!ai.enabled || inst.containsKey(ai.packageName) || isProtected(ai.packageName)) continue;
@@ -1611,35 +1615,29 @@ public class MainActivity extends Activity {
             return;
         }
         final Set<String> chosen = new LinkedHashSet<>(readLines(KEY_AUTO_PKGS));
-        final List<String> pk = new ArrayList<>();       // posición -> paquete
-        final List<Boolean> isHelper = new ArrayList<>(); // posición -> es auxiliar
+        final List<String> pk = new ArrayList<>(); // posición -> paquete
         List<Opt> ao = new ArrayList<>();
         ao.add(header("Apps"));
         for (Entry e : apps) {
-            Opt x = toggleOpt(pk.size(), vpnTag(e.pkg, e.label), chosen.contains(e.pkg));
+            Opt x = toggleOpt(pk.size(), e.label, chosen.contains(e.pkg));
             x.pkg = e.pkg;
+            x.sub = autoNote(pm, e.pkg);
             ao.add(x);
             pk.add(e.pkg);
-            isHelper.add(false);
         }
         if (!helpers.isEmpty()) {
             ao.add(header("Procesos y servicios auxiliares"));
             for (String[] h : helpers) {
-                ao.add(toggleOpt(pk.size(), vpnTag(h[0], h[1]), chosen.contains(h[0])));
+                Opt x = toggleOpt(pk.size(), h[1], chosen.contains(h[0]));
+                x.sub = autoNote(pm, h[0]);
+                ao.add(x);
                 pk.add(h[0]);
-                isHelper.add(true);
             }
         }
         showOptions("Apps que se cierran solas", ao, (x, r) -> {
             String pkg = pk.get(x.id);
             if (!chosen.remove(pkg)) chosen.add(pkg);
             saveLines(KEY_AUTO_PKGS, chosen);
-            if (isHelper.get(x.id)) {
-                Set<String> hs = new LinkedHashSet<>(readLines(KEY_AUTO_HELP));
-                if (chosen.contains(pkg)) hs.add(pkg);
-                else hs.remove(pkg);
-                saveLines(KEY_AUTO_HELP, hs);
-            }
             if (r != null) r.toggle();
         });
         for (Entry e : apps) {
@@ -1660,9 +1658,63 @@ public class MainActivity extends Activity {
         return l + " (" + ai.packageName + ")";
     }
 
-    /** Las VPN se pueden elegir, pero se avisa que cerrarlas corta la conexión. */
-    private String vpnTag(String pkg, String label) {
-        return pkg.toLowerCase(Locale.ROOT).contains("vpn") ? label + " (corta la VPN)" : label;
+    /** Aviso corto de qué pasa al cerrar ese paquete (y qué subprocesos suyos se cortan con él). */
+    private String autoNote(PackageManager pm, String pkg) {
+        String p = pkg.toLowerCase(Locale.ROOT);
+        String note;
+        if (p.contains("vpn")) {
+            note = "Corta la VPN si está activa.";
+        } else if (p.equals("com.android.chrome") || p.contains("webview")) {
+            note = "Las vistas web tardan un poco más al reabrir.";
+        } else if (p.contains("browser") || p.contains("tvweb")) {
+            note = "El navegador tarda un poco más en abrir la próxima vez.";
+        } else if (p.equals("com.android.providers.media")) {
+            note = "Se reabre solo; los exploradores tardan un toque más en listar.";
+        } else if (p.equals("com.android.packageinstaller")) {
+            note = "No lo cierres mientras se instala algo; se reabre solo.";
+        } else if (p.equals("com.android.keychain")) {
+            note = "Guarda certificados: OpenVPN puede tardar más en reconectar.";
+        } else if (SAFE_HELPERS.contains(p)) {
+            note = "Se reabre solo cuando algo lo pide; sin efecto visible.";
+        } else if (p.contains("file") || p.contains("explorer") || p.contains("manager")) {
+            note = "Solo tarda un toque más en abrir la próxima vez.";
+        } else {
+            note = "Se reabre desde cero; tarda un toque más.";
+        }
+        String procs = subProcs(pm, pkg);
+        return procs.isEmpty() ? note : "Cierra también " + procs + ". " + note;
+    }
+
+    /** Subprocesos propios del paquete (":webview_service", ":openvpn"...) leídos de su manifiesto; sin abrir la app. */
+    private String subProcs(PackageManager pm, String pkg) {
+        try {
+            PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SERVICES);
+            List<String> names = new ArrayList<>();
+            if (pi.services != null) {
+                for (ServiceInfo si : pi.services) {
+                    String pn = si.processName;
+                    if (pn == null || !pn.startsWith(pkg + ":")) continue;
+                    String n = pn.substring(pkg.length());
+                    if (n.contains("sandboxed_process") || n.contains("privileged_process")) continue;
+                    if (!names.contains(n)) names.add(n);
+                }
+            }
+            if (names.isEmpty()) return "";
+            Collections.sort(names, new Comparator<String>() {
+                @Override
+                public int compare(String a, String b) {
+                    int sa = (a.contains("webview") || a.contains("vpn")) ? 0 : 1;
+                    int sb = (b.contains("webview") || b.contains("vpn")) ? 0 : 1;
+                    return sa != sb ? sa - sb : a.compareTo(b);
+                }
+            });
+            String out = names.get(0);
+            if (names.size() > 1) out += ", " + names.get(1);
+            if (names.size() > 2) out += " y " + (names.size() - 2) + " más";
+            return out;
+        } catch (Throwable t) {
+            return "";
+        }
     }
 
     // ---------- Ajustes ----------
@@ -1899,6 +1951,7 @@ public class MainActivity extends Activity {
         boolean on;
         boolean selected;
         boolean info;
+        String sub;
         boolean swatch;
         int swA, swB;
 
@@ -1951,6 +2004,8 @@ public class MainActivity extends Activity {
         pOptState.setTypeface(medium);
         pOptState.setTextSize(11 * sd);
         pOptState.setTextAlign(Paint.Align.RIGHT);
+        pOptSub.setColor(0x99FFFFFF);
+        pOptSub.setTextSize(12 * sd);
         pLine.setStyle(Paint.Style.STROKE);
         pLine.setStrokeCap(Paint.Cap.ROUND);
         pLine.setStrokeJoin(Paint.Join.ROUND);
@@ -1963,6 +2018,7 @@ public class MainActivity extends Activity {
         boolean on;
         Bitmap icon;
         String shownTitle = "";
+        String shownSub;
         String headText;
         Paint swPaint;
         private final RectF rect = new RectF();
@@ -2005,7 +2061,7 @@ public class MainActivity extends Activity {
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             setMeasuredDimension(MeasureSpec.getSize(widthSpec),
-                    o.kind == K_HEADER ? dp(34) : (o.info ? dp(48) : dp(56)));
+                    o.kind == K_HEADER ? dp(34) : (o.info ? dp(48) : (o.sub != null ? dp(66) : dp(56))));
         }
 
         private int leftInset() {
@@ -2030,6 +2086,10 @@ public class MainActivity extends Activity {
             if (o.kind == K_HEADER) return;
             int avail = Math.max(dp(40), w - leftInset() - rightReserve());
             shownTitle = TextUtils.ellipsize(o.label, pOptTitle, avail, TextUtils.TruncateAt.END).toString();
+            if (o.sub != null) {
+                shownSub = TextUtils.ellipsize(o.sub, pOptSub, Math.max(dp(40), w - leftInset() - dp(100)),
+                        TextUtils.TruncateAt.END).toString();
+            }
         }
 
         @Override
@@ -2080,6 +2140,10 @@ public class MainActivity extends Activity {
             }
 
             float base = cy - (pOptTitle.descent() + pOptTitle.ascent()) / 2f;
+            if (o.sub != null && shownSub != null) {
+                base = cy - dp(2);
+                c.drawText(shownSub, x, cy + dp(17), pOptSub);
+            }
             c.drawText(shownTitle, x, base, pOptTitle);
 
             float right = w - dp(18);
