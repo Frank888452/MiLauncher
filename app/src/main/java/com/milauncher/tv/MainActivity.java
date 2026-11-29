@@ -9,6 +9,7 @@ import android.content.pm.ApplicationInfo;
 import android.net.Network;
 import android.os.Handler;
 import android.os.Looper;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import android.app.Activity;
@@ -100,7 +101,13 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_PKGS = "auto_pkgs";       // apps elegidas para cerrarse solas
     private static final String KEY_AUTO_SEC = "auto_sec";         // segundos de espera
     private static final String KEY_AUTO_PENDING = "auto_pending"; // apps elegidas que se abrieron y faltan cerrar
+    private static final String KEY_AUTO_HELP = "auto_help";       // elegidos que son procesos auxiliares (sin ícono en el launcher)
     private static final int[] AUTO_SECS = {1, 3, 7, 15, 30, 60};
+    // Auxiliares del sistema que se pueden elegir a mano (no críticos): WebView, servicios extra, calendario y aprovisionamiento.
+    private static final List<String> SAFE_HELPERS = Arrays.asList(
+            "com.android.webview", "com.google.android.webview", "android.ext.services",
+            "com.google.android.ext.services", "com.android.providers.calendar",
+            "com.android.managedprovisioning");
     private static final String KEY_LABELS = "labels";  // líneas "paquete|fecha|nombre"
     private static final String KEY_LABELS_LOC = "labels_loc"; // idioma con el que se guardaron
     private static final String KEY_BG = "bg";          // "p0".."p7"
@@ -1498,12 +1505,14 @@ public class MainActivity extends Activity {
                         + "». Probá Ajustes > Memoria > Probar conexión ADB local")));
     }
 
-    /** Apps que nunca se pueden marcar para cierre automático: sistema, VPN, teclado, control remoto y este launcher. */
+    /**
+     * Qué NO se puede marcar nunca: este launcher, el sistema, el teclado, el control remoto y Bluetooth.
+     * Sí se pueden elegir las apps instaladas por el usuario (incluidas las VPN) y unos pocos auxiliares
+     * seguros del sistema (WebView y similares).
+     */
     private boolean isProtected(String pkg) {
-        if (pkg.equals(getPackageName())) return true;
-        String p = pkg.toLowerCase(Locale.ROOT);
-        if (p.contains("vpn") || p.contains(".ime") || p.contains("inputmethod")
-                || p.contains("keyboard") || p.contains("remote") || p.contains("bluetooth")) return true;
+        if (AdbCloser.neverClose(getPackageName(), pkg)) return true;
+        if (SAFE_HELPERS.contains(pkg)) return false;
         try {
             ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
             return (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
@@ -1513,14 +1522,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Al abrir una app: queda pendiente si está marcada, y los auxiliares marcados se cierran al volver. */
     private void markAutoPending(String pkg) {
         if (!prefs.getBoolean(KEY_AUTO_ON, false)) return;
-        if (!readLines(KEY_AUTO_PKGS).contains(pkg)) return;
+        List<String> chosen = readLines(KEY_AUTO_PKGS);
         List<String> pend = readLines(KEY_AUTO_PENDING);
-        if (!pend.contains(pkg)) {
+        boolean changed = false;
+        if (chosen.contains(pkg) && !pend.contains(pkg)) {
             pend.add(pkg);
-            saveLines(KEY_AUTO_PENDING, pend);
+            changed = true;
         }
+        for (String h : readLines(KEY_AUTO_HELP)) {
+            if (chosen.contains(h) && !pend.contains(h)) {
+                pend.add(h);
+                changed = true;
+            }
+        }
+        if (changed) saveLines(KEY_AUTO_PENDING, pend);
     }
 
     /** Un solo aviso programado, y solo mientras el launcher está a la vista: en reposo no gasta nada. */
@@ -1566,35 +1584,85 @@ public class MainActivity extends Activity {
     }
 
     private void showAutoApps() {
+        PackageManager pm = getPackageManager();
         Map<String, Entry> inst = queryInstalled();
-        final List<Entry> list = new ArrayList<>();
-        for (Entry e : inst.values()) if (!isProtected(e.pkg)) list.add(e);
-        Collections.sort(list, new Comparator<Entry>() {
+        final List<Entry> apps = new ArrayList<>();
+        for (Entry e : inst.values()) if (!isProtected(e.pkg)) apps.add(e);
+        Collections.sort(apps, new Comparator<Entry>() {
             @Override
             public int compare(Entry a, Entry b) {
                 return a.label.toLowerCase().compareTo(b.label.toLowerCase());
             }
         });
-        if (list.isEmpty()) {
-            toast("No hay apps que se puedan marcar");
+        // Procesos auxiliares: paquetes activados que no tienen ícono en el launcher (WebView, servicios extra...).
+        final List<String[]> helpers = new ArrayList<>();
+        for (ApplicationInfo ai : pm.getInstalledApplications(0)) {
+            if (!ai.enabled || inst.containsKey(ai.packageName) || isProtected(ai.packageName)) continue;
+            helpers.add(new String[]{ai.packageName, helperLabel(pm, ai)});
+        }
+        Collections.sort(helpers, new Comparator<String[]>() {
+            @Override
+            public int compare(String[] a, String[] b) {
+                return a[1].toLowerCase().compareTo(b[1].toLowerCase());
+            }
+        });
+        if (apps.isEmpty() && helpers.isEmpty()) {
+            toast("No hay nada que se pueda marcar");
             return;
         }
         final Set<String> chosen = new LinkedHashSet<>(readLines(KEY_AUTO_PKGS));
+        final List<String> pk = new ArrayList<>();       // posición -> paquete
+        final List<Boolean> isHelper = new ArrayList<>(); // posición -> es auxiliar
         List<Opt> ao = new ArrayList<>();
-        for (int i = 0; i < list.size(); i++) {
-            Opt x = toggleOpt(i, list.get(i).label, chosen.contains(list.get(i).pkg));
-            x.pkg = list.get(i).pkg;
+        ao.add(header("Apps"));
+        for (Entry e : apps) {
+            Opt x = toggleOpt(pk.size(), vpnTag(e.pkg, e.label), chosen.contains(e.pkg));
+            x.pkg = e.pkg;
             ao.add(x);
+            pk.add(e.pkg);
+            isHelper.add(false);
+        }
+        if (!helpers.isEmpty()) {
+            ao.add(header("Procesos y servicios auxiliares"));
+            for (String[] h : helpers) {
+                ao.add(toggleOpt(pk.size(), vpnTag(h[0], h[1]), chosen.contains(h[0])));
+                pk.add(h[0]);
+                isHelper.add(true);
+            }
         }
         showOptions("Apps que se cierran solas", ao, (x, r) -> {
-            String pkg = list.get(x.id).pkg;
+            String pkg = pk.get(x.id);
             if (!chosen.remove(pkg)) chosen.add(pkg);
             saveLines(KEY_AUTO_PKGS, chosen);
+            if (isHelper.get(x.id)) {
+                Set<String> hs = new LinkedHashSet<>(readLines(KEY_AUTO_HELP));
+                if (chosen.contains(pkg)) hs.add(pkg);
+                else hs.remove(pkg);
+                saveLines(KEY_AUTO_HELP, hs);
+            }
             if (r != null) r.toggle();
         });
-        for (Entry e : list) {
+        for (Entry e : apps) {
             if (!iconCache.containsKey(e.pkg) && loading.add(e.pkg)) loadIconAsync(e);
         }
+    }
+
+    private String helperLabel(PackageManager pm, ApplicationInfo ai) {
+        String l = labelCache.get(ai.packageName);
+        if (l == null) {
+            try {
+                l = String.valueOf(ai.loadLabel(pm));
+            } catch (Throwable t) {
+                l = ai.packageName;
+            }
+            labelCache.put(ai.packageName, l);
+        }
+        return l + " (" + ai.packageName + ")";
+    }
+
+    /** Las VPN se pueden elegir, pero se avisa que cerrarlas corta la conexión. */
+    private String vpnTag(String pkg, String label) {
+        return pkg.toLowerCase(Locale.ROOT).contains("vpn") ? label + " (corta la VPN)" : label;
     }
 
     // ---------- Ajustes ----------

@@ -165,10 +165,21 @@ final class AdbCloser {
         }
     }
 
-    /** Solo nombres de paquete normales, y nunca este launcher ni VPN. */
+    /** Solo nombres de paquete normales y nunca lo crítico (ver neverClose). */
     private static boolean valid(Context app, String p) {
         if (p == null || !p.matches("[A-Za-z0-9_.]+")) return false;
-        return !p.equals(app.getPackageName()) && !p.toLowerCase().contains("vpn");
+        return !neverClose(app.getPackageName(), p);
+    }
+
+    /** Lo que jamás se cierra: este launcher, el sistema, ajustes, teclado, control remoto y Bluetooth. */
+    static boolean neverClose(String own, String pkg) {
+        if (pkg.equals(own) || pkg.equals("android")) return true;
+        String p = pkg.toLowerCase();
+        return p.startsWith("com.android.systemui") || p.startsWith("com.android.settings")
+                || p.startsWith("com.android.tv.settings") || p.startsWith("com.droidlogic")
+                || p.startsWith("com.android.inputmethod") || p.startsWith("com.android.bluetooth")
+                || p.contains(".ime") || p.contains("inputmethod") || p.contains("keyboard")
+                || p.contains("remote") || p.contains("bluetooth");
     }
 
     // ---------- Conexión ADB ----------
