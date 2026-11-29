@@ -103,8 +103,10 @@ public class MainActivity extends Activity {
     private static final String KEY_AUTO_PKGS = "auto_pkgs";       // apps elegidas para cerrarse solas
     private static final String KEY_AUTO_SEC = "auto_sec";         // segundos de espera
     private static final String KEY_AUTO_PENDING = "auto_pending"; // apps elegidas que se abrieron y faltan cerrar
+    private static final String KEY_AUTO_CUSTOM = "auto_custom";     // líneas "paquete|segundos" (tiempo propio)
     private static final String KEY_AUTO_HELP = "auto_help";       // elegidos que son procesos auxiliares (sin ícono en el launcher)
-    private static final int[] AUTO_SECS = {1, 3, 7, 15, 30, 60};
+    private static final int[] AUTO_SECS = {1, 3, 7, 15, 30, 60};            // tiempo por defecto
+    private static final int[] CUSTOM_SECS = {1, 5, 15, 30, 60, 120};         // tiempo personalizado
     // Auxiliares del sistema que se pueden elegir a mano (no críticos): WebView, servicios extra, calendario y aprovisionamiento.
     private static final List<String> SAFE_HELPERS = Arrays.asList(
             "com.android.webview", "com.google.android.webview", "android.ext.services",
@@ -233,7 +235,8 @@ public class MainActivity extends Activity {
 
     private ConnectivityManager cm;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final Runnable autoRunnable = () -> runAutoClose();
+    private final List<Runnable> autoTimers = new ArrayList<>(); // un aviso programado por cada tiempo distinto
+    private String imeCache; // paquete del teclado activo (se lee al abrir la lista o al cerrar)
 
     // ---------- Ciclo de vida ----------
 
@@ -274,7 +277,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         if (currentPanel != null) currentPanel.dismiss();
-        ui.removeCallbacks(autoRunnable);
+        cancelAutoTimers();
         super.onPause();
     }
 
@@ -1510,12 +1513,13 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Qué NO se puede marcar nunca: este launcher, el sistema, el teclado, el control remoto y Bluetooth.
+     * Qué NO se puede marcar nunca: este launcher, el sistema, Ajustes, droidlogic, el control remoto y Bluetooth.
      * Sí se pueden elegir las apps instaladas por el usuario (incluidas las VPN) y unos pocos auxiliares
      * seguros del sistema (WebView y similares).
      */
     private boolean isProtected(String pkg) {
         if (AdbCloser.neverClose(getPackageName(), pkg)) return true;
+        if (pkg.equals(imeCache)) return false; // el teclado activo se puede elegir
         if (SAFE_HELPERS.contains(pkg)) return false;
         try {
             ApplicationInfo ai = getPackageManager().getApplicationInfo(pkg, 0);
@@ -1545,26 +1549,180 @@ public class MainActivity extends Activity {
         if (changed) saveLines(KEY_AUTO_PENDING, pend);
     }
 
-    /** Un solo aviso programado, y solo mientras el launcher está a la vista: en reposo no gasta nada. */
+    /**
+     * Cada paquete pendiente tiene su propio tiempo (el suyo, o el "por defecto"). Se agrupan por tiempo y
+     * cada grupo usa un único aviso programado. Solo corre con el launcher a la vista: en reposo no gasta nada.
+     */
     private void scheduleAutoClose() {
-        ui.removeCallbacks(autoRunnable);
+        cancelAutoTimers();
         if (!prefs.getBoolean(KEY_AUTO_ON, false)) return;
-        if (readLines(KEY_AUTO_PENDING).isEmpty()) return;
-        ui.postDelayed(autoRunnable, prefs.getInt(KEY_AUTO_SEC, 15) * 1000L);
+        List<String> pend = readLines(KEY_AUTO_PENDING);
+        if (pend.isEmpty()) return;
+        Map<String, Integer> custom = readCustom();
+        int def = prefs.getInt(KEY_AUTO_SEC, 15);
+        Map<Integer, List<String>> groups = new HashMap<>();
+        for (String p : pend) {
+            Integer c = custom.get(p);
+            int sec = c != null ? c : def;
+            List<String> g = groups.get(sec);
+            if (g == null) {
+                g = new ArrayList<>();
+                groups.put(sec, g);
+            }
+            g.add(p);
+        }
+        for (Map.Entry<Integer, List<String>> en : groups.entrySet()) {
+            final List<String> group = en.getValue();
+            Runnable r = () -> runAutoClose(group);
+            autoTimers.add(r);
+            ui.postDelayed(r, en.getKey() * 1000L);
+        }
     }
 
-    private void runAutoClose() {
+    private void cancelAutoTimers() {
+        for (Runnable r : autoTimers) ui.removeCallbacks(r);
+        autoTimers.clear();
+    }
+
+    private void runAutoClose(List<String> group) {
         if (currentPanel != null) {
             scheduleAutoClose(); // hay un panel abierto: esperar otro rato
             return;
         }
+        refreshIme();
         List<String> pend = readLines(KEY_AUTO_PENDING);
-        prefs.edit().putString(KEY_AUTO_PENDING, "").apply();
+        pend.removeAll(group);
+        saveLines(KEY_AUTO_PENDING, pend);
         List<String> chosen = readLines(KEY_AUTO_PKGS);
         List<String> todo = new ArrayList<>();
-        for (String p : pend) if (chosen.contains(p) && !isProtected(p)) todo.add(p);
-        if (todo.isEmpty()) return;
-        AdbCloser.closeAsync(getApplicationContext(), todo, null);
+        for (String p : group) if (chosen.contains(p) && !isProtected(p)) todo.add(p);
+        if (!todo.isEmpty()) AdbCloser.closeAsync(getApplicationContext(), todo, null);
+    }
+
+    // ---------- Tiempo personalizado ----------
+
+    private Map<String, Integer> readCustom() {
+        Map<String, Integer> m = new HashMap<>();
+        for (String line : readLines(KEY_AUTO_CUSTOM)) {
+            int i = line.lastIndexOf('|');
+            if (i <= 0) continue;
+            try {
+                m.put(line.substring(0, i), Integer.parseInt(line.substring(i + 1)));
+            } catch (Exception ignored) {
+            }
+        }
+        return m;
+    }
+
+    private void setCustom(String pkg, int sec) {
+        Map<String, Integer> m = readCustom();
+        if (sec <= 0) m.remove(pkg);
+        else m.put(pkg, sec);
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, Integer> en : m.entrySet()) {
+            sb.append(en.getKey()).append('|').append(en.getValue()).append('\n');
+        }
+        prefs.edit().putString(KEY_AUTO_CUSTOM, sb.toString()).apply();
+    }
+
+    private String customCountLabel() {
+        List<String> chosen = readLines(KEY_AUTO_PKGS);
+        int n = 0;
+        for (String k : readCustom().keySet()) if (chosen.contains(k)) n++;
+        return n == 0 ? "Ninguno" : String.valueOf(n);
+    }
+
+    /** Lista de los marcados en "Apps a cerrar", cada uno con su tiempo (o "Por defecto"). */
+    private void showCustomTimes() {
+        List<String> chosen = readLines(KEY_AUTO_PKGS);
+        if (chosen.isEmpty()) {
+            toast("Primero marcá apps en «Apps a cerrar»");
+            return;
+        }
+        PackageManager pm = getPackageManager();
+        Map<String, Entry> inst = queryInstalled();
+        Map<String, Integer> custom = readCustom();
+        final List<String[]> items = new ArrayList<>(); // {paquete, nombre}
+        for (String p : chosen) {
+            Entry e = inst.get(p);
+            items.add(new String[]{p, e != null ? e.label : labelFor(pm, p)});
+        }
+        Collections.sort(items, new Comparator<String[]>() {
+            @Override
+            public int compare(String[] a, String[] b) {
+                return a[1].toLowerCase().compareTo(b[1].toLowerCase());
+            }
+        });
+        List<Opt> co = new ArrayList<>();
+        List<Entry> toLoad = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            String pkg = items.get(i)[0];
+            Integer c = custom.get(pkg);
+            Opt x = valueOpt(i, items.get(i)[1], c != null ? fmtSecs(c) : "Por defecto");
+            Entry e = inst.get(pkg);
+            if (e != null) {
+                x.pkg = pkg;
+                toLoad.add(e);
+            }
+            co.add(x);
+        }
+        showOptions("Tiempo personalizado", co,
+                (x, r) -> pickCustomTime(items.get(x.id)[0], items.get(x.id)[1]));
+        for (Entry e : toLoad) {
+            if (!iconCache.containsKey(e.pkg) && loading.add(e.pkg)) loadIconAsync(e);
+        }
+    }
+
+    private void pickCustomTime(final String pkg, String label) {
+        Integer cur = readCustom().get(pkg);
+        List<Opt> t = new ArrayList<>();
+        for (int i = 0; i < CUSTOM_SECS.length; i++) {
+            Opt x = action(i, fmtSecs(CUSTOM_SECS[i]));
+            x.selected = cur != null && cur == CUSTOM_SECS[i];
+            t.add(x);
+        }
+        Opt d = action(CUSTOM_SECS.length, "Por defecto (" + fmtSecs(prefs.getInt(KEY_AUTO_SEC, 15)) + ")");
+        d.selected = cur == null;
+        t.add(d);
+        showOptions(label, t, (x, r) -> {
+            setCustom(pkg, x.id < CUSTOM_SECS.length ? CUSTOM_SECS[x.id] : 0);
+            showCustomTimes(); // volver a la lista para seguir asignando
+        });
+    }
+
+    private String labelFor(PackageManager pm, String pkg) {
+        try {
+            return helperLabel(pm, pm.getApplicationInfo(pkg, 0));
+        } catch (Exception e) {
+            return pkg;
+        }
+    }
+
+    // ---------- Teclado activo ----------
+
+    /** Paquete del teclado configurado ahora en el sistema (por ejemplo com.google.android.leanback.ime). */
+    private void refreshIme() {
+        imeCache = null;
+        try {
+            String id = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+            if (id != null) {
+                int i = id.indexOf('/');
+                imeCache = i > 0 ? id.substring(0, i) : id;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Todos los paquetes que son teclados (para no ofrecer los que no están en uso). */
+    private Set<String> imePackages() {
+        Set<String> out = new LinkedHashSet<>();
+        try {
+            for (ResolveInfo ri : getPackageManager().queryIntentServices(new Intent("android.view.InputMethod"), 0)) {
+                out.add(ri.serviceInfo.packageName);
+            }
+        } catch (Throwable ignored) {
+        }
+        return out;
     }
 
     private String fmtSecs(int s) {
@@ -1583,12 +1741,15 @@ public class MainActivity extends Activity {
             x.selected = AUTO_SECS[i] == cur;
             t.add(x);
         }
-        showOptions("Esperar antes de cerrar", t,
+        showOptions("Tiempo por defecto", t,
                 (x, r) -> prefs.edit().putInt(KEY_AUTO_SEC, AUTO_SECS[x.id]).apply());
     }
 
     private void showAutoApps() {
         PackageManager pm = getPackageManager();
+        refreshIme();
+        final String ime = imeCache;
+        Set<String> imes = imePackages();
         Map<String, Entry> inst = queryInstalled();
         final List<Entry> apps = new ArrayList<>();
         for (Entry e : inst.values()) if (!isProtected(e.pkg)) apps.add(e);
@@ -1598,11 +1759,13 @@ public class MainActivity extends Activity {
                 return a.label.toLowerCase().compareTo(b.label.toLowerCase());
             }
         });
-        // Auxiliares: paquetes activados sin ícono en el launcher (WebView, servicios, compartidos del sistema no críticos).
+        // Auxiliares: paquetes activados sin ícono en el launcher. Los teclados que no están en uso no se ofrecen.
         final List<String[]> helpers = new ArrayList<>();
         for (ApplicationInfo ai : pm.getInstalledApplications(0)) {
-            if (!ai.enabled || inst.containsKey(ai.packageName) || isProtected(ai.packageName)) continue;
-            helpers.add(new String[]{ai.packageName, helperLabel(pm, ai)});
+            String pkg = ai.packageName;
+            if (!ai.enabled || inst.containsKey(pkg) || pkg.equals(ime) || imes.contains(pkg)) continue;
+            if (isProtected(pkg)) continue;
+            helpers.add(new String[]{pkg, helperLabel(pm, ai)});
         }
         Collections.sort(helpers, new Comparator<String[]>() {
             @Override
@@ -1610,7 +1773,16 @@ public class MainActivity extends Activity {
                 return a[1].toLowerCase().compareTo(b[1].toLowerCase());
             }
         });
-        if (apps.isEmpty() && helpers.isEmpty()) {
+        // El teclado activo va al final de los auxiliares.
+        String[] imeRow = null;
+        if (ime != null && !inst.containsKey(ime) && !isProtected(ime)) {
+            try {
+                ApplicationInfo ai = pm.getApplicationInfo(ime, 0);
+                if (ai.enabled) imeRow = new String[]{ime, helperLabel(pm, ai)};
+            } catch (Exception ignored) {
+            }
+        }
+        if (apps.isEmpty() && helpers.isEmpty() && imeRow == null) {
             toast("No hay nada que se pueda marcar");
             return;
         }
@@ -1625,7 +1797,7 @@ public class MainActivity extends Activity {
             ao.add(x);
             pk.add(e.pkg);
         }
-        if (!helpers.isEmpty()) {
+        if (!helpers.isEmpty() || imeRow != null) {
             ao.add(header("Procesos y servicios auxiliares"));
             for (String[] h : helpers) {
                 Opt x = toggleOpt(pk.size(), h[1], chosen.contains(h[0]));
@@ -1633,10 +1805,20 @@ public class MainActivity extends Activity {
                 ao.add(x);
                 pk.add(h[0]);
             }
+            if (imeRow != null) {
+                Opt x = toggleOpt(pk.size(), imeRow[1], chosen.contains(imeRow[0]));
+                x.sub = autoNote(pm, imeRow[0]);
+                ao.add(x);
+                pk.add(imeRow[0]);
+            }
         }
         showOptions("Apps que se cierran solas", ao, (x, r) -> {
             String pkg = pk.get(x.id);
-            if (!chosen.remove(pkg)) chosen.add(pkg);
+            if (!chosen.remove(pkg)) {
+                chosen.add(pkg);
+            } else {
+                setCustom(pkg, 0); // desmarcado: se olvida su tiempo propio
+            }
             saveLines(KEY_AUTO_PKGS, chosen);
             if (r != null) r.toggle();
         });
@@ -1662,7 +1844,9 @@ public class MainActivity extends Activity {
     private String autoNote(PackageManager pm, String pkg) {
         String p = pkg.toLowerCase(Locale.ROOT);
         String note;
-        if (p.contains("vpn")) {
+        if (pkg.equals(imeCache)) {
+            note = "Teclado activo: tarda un instante en el próximo cuadro de texto; se levanta solo.";
+        } else if (p.contains("vpn")) {
             note = "Corta la VPN si está activa.";
         } else if (p.equals("com.android.chrome") || p.contains("webview")) {
             note = "Las vistas web tardan un poco más al reabrir.";
@@ -1721,7 +1905,7 @@ public class MainActivity extends Activity {
 
     private static final int ID_NEWCAT = 1, ID_RENAME = 2, ID_MOVECAT = 3, ID_DELCAT = 4,
             ID_SIZE = 5, ID_BG = 6, ID_DYN = 7, ID_HIDDEN = 8, ID_HELP = 9, ID_ANDROID = 10,
-            ID_AUTO = 11, ID_AUTO_TIME = 12, ID_AUTO_APPS = 13, ID_ADBTEST = 14, ID_WIFI = 21, ID_BT = 22;
+            ID_AUTO = 11, ID_AUTO_TIME = 12, ID_AUTO_APPS = 13, ID_ADBTEST = 14, ID_AUTO_CUSTOM = 15, ID_WIFI = 21, ID_BT = 22;
 
     private void showSettingsMenu() {
         Map<String, Entry> inst = queryInstalled();
@@ -1742,7 +1926,8 @@ public class MainActivity extends Activity {
         o.add(valueOpt(ID_HIDDEN, "Apps ocultas", String.valueOf(hiddenCount)));
         o.add(header("Memoria"));
         o.add(toggleOpt(ID_AUTO, "Cierre automático de apps", prefs.getBoolean(KEY_AUTO_ON, false)));
-        o.add(valueOpt(ID_AUTO_TIME, "Esperar antes de cerrar", fmtSecs(prefs.getInt(KEY_AUTO_SEC, 15))));
+        o.add(valueOpt(ID_AUTO_TIME, "Tiempo por defecto", fmtSecs(prefs.getInt(KEY_AUTO_SEC, 15))));
+        o.add(valueOpt(ID_AUTO_CUSTOM, "Tiempo personalizado", customCountLabel()));
         o.add(valueOpt(ID_AUTO_APPS, "Apps a cerrar", String.valueOf(readLines(KEY_AUTO_PKGS).size())));
         o.add(action(ID_ADBTEST, "Probar conexión ADB local"));
         o.add(header("Ayuda"));
@@ -1806,6 +1991,9 @@ public class MainActivity extends Activity {
                 }
                 case ID_AUTO_TIME:
                     showAutoTime();
+                    break;
+                case ID_AUTO_CUSTOM:
+                    showCustomTimes();
                     break;
                 case ID_AUTO_APPS:
                     showAutoApps();

@@ -171,14 +171,13 @@ final class AdbCloser {
         return !neverClose(app.getPackageName(), p);
     }
 
-    /** Lo que jamás se cierra: este launcher, el sistema, ajustes, teclado, control remoto y Bluetooth. */
+    /** Lo que jamás se cierra: este launcher, el sistema, Ajustes, droidlogic, control remoto y Bluetooth. */
     static boolean neverClose(String own, String pkg) {
         if (pkg.equals(own) || pkg.equals("android")) return true;
         String p = pkg.toLowerCase();
         return p.startsWith("com.android.systemui") || p.startsWith("com.android.settings")
                 || p.startsWith("com.android.tv.settings") || p.startsWith("com.droidlogic")
-                || p.startsWith("com.android.inputmethod") || p.startsWith("com.android.bluetooth")
-                || p.contains(".ime") || p.contains("inputmethod") || p.contains("keyboard")
+                || p.startsWith("com.android.bluetooth")
                 || p.contains("remote") || p.contains("bluetooth");
     }
 
